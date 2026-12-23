@@ -1,0 +1,12 @@
+**
+!apps
+!docker
+!services
+**/vendor
+**/target
+**/node_modules
+**/.env
+**/.DS_Store
+apps/*/bootstrap/cache/*.php
+apps/symfony-swoole/var/*
+apps/*/storage/logs/*.log

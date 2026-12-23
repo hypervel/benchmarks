@@ -1,0 +1,11 @@
+.DS_Store
+.env
+.env.*
+!.env.example
+/results/
+vendor/
+target/
+node_modules/
+*.log
+/apps/*/bootstrap/cache/*.php
+/apps/symfony-swoole/var/

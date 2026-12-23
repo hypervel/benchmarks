@@ -1,0 +1,10 @@
+# One role per machine. The ports are unauthenticated: publish them on a private network only.
+services:
+  app:
+    ports: ["${BIND_ADDRESS:-0.0.0.0}:${APP_PORT:-18000}:8000"]
+  mysql:
+    ports: ["${BIND_ADDRESS:-0.0.0.0}:${DB_PORT:-3306}:3306"]
+  slow-service:
+    ports: ["${BIND_ADDRESS:-0.0.0.0}:9100:9100"]
+  stats-agent:
+    ports: ["${BIND_ADDRESS:-0.0.0.0}:${STATS_PORT:-19200}:9200"]

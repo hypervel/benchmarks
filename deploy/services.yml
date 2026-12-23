@@ -1,0 +1,115 @@
+# Every service, without placement. Combine with all-in-one.yml or distributed.yml through ./bench.
+name: framework-benchmark
+
+x-ulimits: &ulimits
+  nofile: { soft: 1048576, hard: 1048576 }
+
+services:
+  app:
+    image: benchmark-${BENCH_APP:-hypervel}
+    build:
+      context: ..
+      dockerfile: apps/${BENCH_APP:-hypervel}/Dockerfile
+    labels: { benchmark.role: app }
+    cpus: ${APP_CPUS:-1}
+    cpuset: ${APP_CPUSET:-}
+    mem_limit: ${APP_MEMORY:-2g}
+    ulimits: *ulimits
+    sysctls:
+      net.core.somaxconn: 65535
+      net.ipv4.ip_local_port_range: 1024 65535
+      # Laravel Go closes most connections to the slow service after one request. Reuse their ports, or they run out.
+      net.ipv4.tcp_tw_reuse: 1
+    environment:
+      APP_CPUS: ${APP_CPUS:-1}
+      # Empty means two per CPU.
+      SERVER_WORKERS: ${SERVER_WORKERS:-}
+      SLOW_SERVICE_URL: ${SLOW_SERVICE_URL:-http://slow-service:9100/}
+      # Laravel Rust and Go accept 8192 connections by default, which would cap slow-io at 8192 / 5 s = 1638 QPS.
+      # This equals the coroutine limit of Hypervel.
+      SERVER_MAX_CONNECTIONS: 100000
+      # Hypervel and Laravel read DB_*, the others read DATABASE_URL.
+      DB_HOST: ${DB_HOST:-mysql}
+      DB_PORT: ${DB_PORT:-3306}
+      DB_DATABASE: benchmark
+      DB_USERNAME: benchmark
+      DB_PASSWORD: ${DB_PASSWORD:-benchmark}
+      DATABASE_URL: mysql://benchmark:${DB_PASSWORD:-benchmark}@${DB_HOST:-mysql}:${DB_PORT:-3306}/benchmark
+
+  mysql:
+    image: mysql:8.4
+    labels: { benchmark.role: mysql }
+    command:
+      - --max-connections=2000
+      - --innodb-buffer-pool-size=512M
+      - --skip-log-bin
+      - --performance-schema=OFF
+    cpus: ${MYSQL_CPUS:-3}
+    cpuset: ${MYSQL_CPUSET:-}
+    mem_limit: ${MYSQL_MEMORY:-2g}
+    ulimits: *ulimits
+    environment:
+      MYSQL_DATABASE: benchmark
+      MYSQL_USER: benchmark
+      MYSQL_PASSWORD: ${DB_PASSWORD:-benchmark}
+      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD:-benchmark}
+    volumes:
+      - ../database/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      # The entrypoint's temporary server has no TCP listener, so this passes only after seeding.
+      test: mysqladmin ping -h 127.0.0.1 -ubenchmark -p"$$MYSQL_PASSWORD" --silent
+      interval: 2s
+      timeout: 5s
+      retries: 30
+
+  slow-service:
+    image: benchmark-slow-service
+    build:
+      context: ..
+      dockerfile: services/slow-service/Dockerfile
+    labels: { benchmark.role: slow-service }
+    cpus: ${AUX_CPUS:-1}
+    cpuset: ${AUX_CPUSET:-}
+    # Holds every open slow-io request: about 16 KB each.
+    mem_limit: 1g
+    ulimits: *ulimits
+    sysctls:
+      net.core.somaxconn: 65535
+    environment:
+      SLOW_DELAY_MS: ${SLOW_DELAY_MS:-5000}
+
+  stats-agent:
+    image: benchmark-stats-agent
+    build:
+      context: ..
+      dockerfile: services/stats-agent/Dockerfile
+    cpus: ${AUX_CPUS:-1}
+    cpuset: ${AUX_CPUSET:-}
+    mem_limit: 256m
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+
+  k6:
+    image: grafana/k6:2.4.0
+    profiles: [tools]
+    labels: { benchmark.role: k6 }
+    cpus: ${K6_CPUS:-3}
+    cpuset: ${K6_CPUSET:-}
+    mem_limit: ${K6_MEMORY:-4g}
+    ulimits: *ulimits
+    sysctls:
+      net.ipv4.ip_local_port_range: 1024 65535
+    environment:
+      K6_NO_USAGE_REPORT: "true"
+    volumes:
+      - ../k6:/scripts:ro
+
+  tools:
+    image: oven/bun:1.5.0-slim
+    profiles: [tools]
+    working_dir: /srv
+    volumes:
+      - ../report:/srv:ro
+      # Only read for the versions in the lock files.
+      - ../apps:/apps:ro
+      - ../results:/results

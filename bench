@@ -1,0 +1,544 @@
+#!/usr/bin/env bash
+# Entry point for the framework benchmark. The host only needs Docker, bash and curl.
+set -euo pipefail
+
+ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+ALL_TARGETS="hypervel laravel-octane symfony-swoole laravel-rust laravel-go"
+ALL_SCENARIOS="json orm-list orm-show qb-list qb-show slow-io"
+
+fail() { echo "error: $*" >&2; exit 1; }
+
+# Exports the settings of an env file. A variable that is already set wins. The file is parsed, never executed.
+load_env_file() {
+  local file=$1 line name value number=0
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    number=$((number + 1))
+    line=${line%$'\r'}
+    case "$line" in '' | '#'*) continue ;; esac
+    name=${line%%=*} value=${line#*=}
+    # The message leaves out the line itself, because it may hold a password.
+    [[ $line == *=* && $name =~ ^[A-Za-z_][A-Za-z0-9_]*$ ]] || fail "$file, line $number: expected NAME=value"
+    case "$value" in \"*\" | \'*\') value=${value:1:${#value}-2} ;; esac
+    if [ -z "${!name+set}" ]; then export "$name=$value"; fi
+  done <"$file"
+}
+load_env_file "${ENV_FILE:-$ROOT/.env}"
+
+MODE=${MODE:-all-in-one}
+TARGETS=$ALL_TARGETS
+# Without a profile and a scenario, a run measures the steady load first and then the highest throughput.
+SCENARIOS=
+PROFILE=
+REPEAT=3
+QUICK=
+# Empty means the default of the profile, see duration_of.
+DURATION=
+WARMUP=10
+# Empty means VUS_PER_APP_CPU for each CPU of the target, so targets of any size get the same load per CPU.
+VUS=
+VUS_PER_APP_CPU=128
+# Also for each CPU of the target. The steady rate is meant to stay below the limit of every target in orm-mix, and the
+# ramp to end above it.
+RATE=${RATE:-}
+RATE_PER_APP_CPU=200
+RAMP_TO=${RAMP_TO:-}
+RAMP_TO_PER_APP_CPU=10000
+# CPUs that k6 needs for each CPU of the target. Its own work per request outweighs that of the json route.
+K6_CPUS_PER_APP_CPU=3
+K6_CPUS_PER_APP_CPU_JSON=10
+# Several steps, because a target that is overloaded serves less than its highest QPS.
+# Near 32,000 connections to one address, Linux spends most of the CPU time in the kernel, and results already dropped
+# at 28,000. A higher step would measure the kernel, not the target.
+SLOW_CONCURRENCY="16000 20000 24000"
+# Time for a remote target to finish the requests that the previous slow-io step left open.
+SLOW_DRAIN_SECONDS=10
+APP_PORT=${APP_PORT:-18000}
+STATS_PORT=${STATS_PORT:-19200}
+READY_TIMEOUT_SECONDS=60
+
+usage() {
+  cat <<USAGE
+Usage: ./bench <command> [options]
+
+Commands
+  build                 Build every image
+  verify                Check routes, middleware, payloads, JIT state and the slow service
+  audit                 Print the SQL, response and connections of every target side by side
+  run                   Run the benchmark and write a report (all-in-one mode)
+  report [directory]    Rebuild the report of a result directory (default: the latest)
+  up <role> [target]    Distributed mode: start mysql, slow-service or app on this machine
+  run-remote <target>   Distributed mode: load a remote app from this machine
+  down                  Stop and remove every benchmark container on this machine
+
+Options for run and run-remote
+  --target=a,b          $ALL_TARGETS
+  --scenario=a,b        $ALL_SCENARIOS orm-mix
+                        (default: all but orm-mix for max, orm-mix for steady and ramp)
+  --profile=NAME        max, steady or ramp (default: steady and then max, or only max with --scenario)
+  --vus=N               Virtual users for the max profile (default $VUS_PER_APP_CPU per CPU of the target)
+  --slow-concurrency=a,b
+                        Open requests per slow-io step; stops when the target no longer keeps up
+                        (default ${SLOW_CONCURRENCY// /,})
+  --rate=N              Requests per second for steady (default $RATE_PER_APP_CPU per CPU of the target)
+  --ramp-to=N           Final requests per second for ramp (default $RAMP_TO_PER_APP_CPU per CPU of the target)
+  --duration=SECONDS    Measured time per run
+                        (default $(duration_of max) for max and slow-io, $(duration_of steady) for steady, $(duration_of ramp) for ramp)
+  --warmup=SECONDS      Warm-up before each run (default $WARMUP)
+  --repeat=N            Fresh containers per target (default $REPEAT)
+  --quick               One repeat, 5 s warm-up, 10 s measured (ramp: 60 s)
+
+Settings such as CPU counts, ports and hosts come from the environment or from .env, see .env.example.
+See README.md for distributed mode.
+USAGE
+}
+
+duration_of() {
+  if [ -n "$DURATION" ]; then echo "$DURATION"; return; fi
+  case "$1" in
+    ramp) if [ -n "$QUICK" ]; then echo 60; else echo 300; fi ;;
+    steady) if [ -n "$QUICK" ]; then echo 10; else echo 30; fi ;;
+    *) if [ -n "$QUICK" ]; then echo 10; else echo 15; fi ;;
+  esac
+}
+
+# Sets RUNS, a list of "profile:scenario". The steady load comes first, because full load raises the memory for good.
+plan_runs() {
+  local scenario
+  case "$PROFILE" in '' | max | steady | ramp) ;; *) fail "unknown profile: $PROFILE" ;; esac
+  for scenario in $SCENARIOS; do
+    case " $ALL_SCENARIOS orm-mix " in *" $scenario "*) ;; *) fail "unknown scenario: $scenario" ;; esac
+  done
+  RUNS=
+  if [ -z "$PROFILE$SCENARIOS" ]; then RUNS=steady:orm-mix; fi
+  PROFILE=${PROFILE:-max}
+  if [ -z "$SCENARIOS" ]; then
+    if [ "$PROFILE" = max ]; then SCENARIOS=$ALL_SCENARIOS; else SCENARIOS=orm-mix; fi
+  fi
+  for scenario in $SCENARIOS; do RUNS="$RUNS $PROFILE:$scenario"; done
+}
+
+log() { echo "[$(date +%H:%M:%S)] $*" >&2; }
+
+compose() {
+  docker compose -f "$ROOT/deploy/services.yml" -f "$ROOT/deploy/$MODE.yml" "$@"
+}
+
+select_target() {
+  local target=$1
+  case " $ALL_TARGETS " in *" $target "*) ;; *) fail "unknown target: $target" ;; esac
+  export BENCH_APP=$target
+}
+
+machine_cpus() { docker info --format '{{.NCPU}}'; }
+
+# "3 2" becomes "3-4": the CPU list of a service that starts at CPU 3 and has 2 CPUs.
+cpu_range() { if [ "$2" -eq 1 ]; then echo "$1"; else echo "$1-$(($1 + $2 - 1))"; fi; }
+
+# All-in-one: splits the CPUs of this machine, so the services cannot take time from each other. The target gets one of
+# eight, because MySQL and k6 need several times its CPU time before the target becomes the bottleneck.
+place_on_cpus() {
+  local total app aux shared mysql k6 count
+  # These may be set in .env for distributed mode. Here every service runs on this machine.
+  unset DB_HOST DB_PORT SLOW_SERVICE_URL
+  total=$(machine_cpus)
+  [ "$total" -ge 4 ] || fail "all-in-one mode needs at least 4 CPUs, Docker has $total"
+  app=${APP_CPUS:-$((total >= 8 ? total / 8 : 1))}
+  aux=${AUX_CPUS:-$((total >= 8 ? total / 8 : 1))}
+  for count in "$app" "$aux" "${MYSQL_CPUS:-1}" "${K6_CPUS:-1}"; do
+    [[ $count =~ ^[1-9][0-9]*$ ]] || fail "CPU counts must be whole numbers, got: $count"
+  done
+  shared=$(((total - app - aux) / 2))
+  mysql=${MYSQL_CPUS:-$shared} k6=${K6_CPUS:-$shared}
+  if [ "$mysql" -lt 1 ] || [ "$k6" -lt 1 ] || [ $((app + mysql + k6 + aux)) -gt "$total" ]; then
+    fail "Docker has $total CPUs, not enough for target=$app mysql=$mysql k6=$k6 slow-service=$aux"
+  fi
+  export APP_CPUS=$app MYSQL_CPUS=$mysql K6_CPUS=$k6 AUX_CPUS=$aux
+  export APP_CPUSET=${APP_CPUSET:-$(cpu_range 0 "$app")}
+  export MYSQL_CPUSET=${MYSQL_CPUSET:-$(cpu_range "$app" "$mysql")}
+  export K6_CPUSET=${K6_CPUSET:-$(cpu_range $((app + mysql)) "$k6")}
+  export AUX_CPUSET=${AUX_CPUSET:-$(cpu_range $((app + mysql + k6)) "$aux")}
+}
+
+# Distributed: a machine runs one role, which may use all of its CPUs.
+use_all_cpus() {
+  local total
+  total=$(machine_cpus)
+  export APP_CPUS=${APP_CPUS:-$total} MYSQL_CPUS=${MYSQL_CPUS:-$total}
+  export K6_CPUS=${K6_CPUS:-$total} AUX_CPUS=${AUX_CPUS:-$total}
+}
+
+# Sets the number of virtual users, and warns when k6 is likely to run out of CPU before the target does.
+size_load() {
+  local app=$1 k6=$2 run factor=0
+  VUS=${VUS:-$((app * VUS_PER_APP_CPU))}
+  RATE=${RATE:-$((app * RATE_PER_APP_CPU))}
+  RAMP_TO=${RAMP_TO:-$((app * RAMP_TO_PER_APP_CPU))}
+  log "target has $app CPUs, k6 has $k6; max: $VUS virtual users, steady: $RATE requests/s, ramp: up to $RAMP_TO"
+  for run in $RUNS; do
+    case "$run" in
+      # slow-io brings its own load, and the steady rate is far below what k6 can send.
+      steady:* | *:slow-io) ;;
+      *:json) factor=$K6_CPUS_PER_APP_CPU_JSON ;;
+      *) if [ "$factor" -eq 0 ]; then factor=$K6_CPUS_PER_APP_CPU; fi ;;
+    esac
+  done
+  if [ "${k6%%.*}" -lt $((app * factor)) ]; then
+    log "warning: k6 should have $((app * factor)) CPUs for these scenarios, or it may limit the fastest targets"
+  fi
+}
+
+# CPUs of a remote target, rounded up, as its stats agent reports them. Prints nothing when no agent sees a target.
+remote_app_cpus() {
+  local url limit
+  for url in $STATS_URLS; do
+    curl -fsS -X POST "$url/start" >/dev/null
+    limit=$(curl -fsS -X POST "$url/stop" | grep -o '"role":"app"[^}]*' | grep -o '"cpu_limit":[0-9.]*' | head -1 | cut -d: -f2) || true
+    [ -n "$limit" ] || continue
+    case "$limit" in *.*) limit=$((${limit%%.*} + 1)) ;; esac
+    echo "$limit"
+    return
+  done
+}
+
+wait_until_ready() {
+  local url=$1 deadline=$((SECONDS + READY_TIMEOUT_SECONDS))
+  until curl -fsS -m 2 -o /dev/null "$url" 2>/dev/null; do
+    if [ "$SECONDS" -ge "$deadline" ]; then
+      compose logs --tail=40 app >&2 || true
+      fail "$url did not answer within $READY_TIMEOUT_SECONDS s"
+    fi
+    if [ "$MODE" = all-in-one ] && [ -z "$(compose ps -q --status running app)" ]; then
+      compose logs --tail=40 app >&2
+      fail "the app container stopped"
+    fi
+    sleep 0.5
+  done
+}
+
+start_dependencies() {
+  compose up -d --wait mysql slow-service stats-agent >&2
+}
+
+start_app() {
+  select_target "$1"
+  compose up -d --no-deps --force-recreate app >&2
+  local address=127.0.0.1
+  if [ "$MODE" = distributed ] && [ "${BIND_ADDRESS:-0.0.0.0}" != 0.0.0.0 ]; then address=$BIND_ADDRESS; fi
+  wait_until_ready "http://$address:$APP_PORT/json"
+}
+
+k6_run() {
+  local scenario=$1 vus=$2 duration=$3 profile=$4
+  compose run --rm -T --no-deps \
+    -e BASE_URL="$BASE_URL" -e SCENARIO="$scenario" -e PROFILE="$profile" \
+    -e VUS="$vus" -e DURATION="$duration" -e RATE="$RATE" -e RAMP_TO="$RAMP_TO" \
+    -e SLOW_DELAY_MS="${SLOW_DELAY_MS:-5000}" \
+    k6 run --quiet --no-color --log-output=stderr /scripts/benchmark.js
+}
+
+stats_start() { local url; for url in $STATS_URLS; do curl -fsS -X POST "$url/start" >/dev/null; done; }
+
+stats_stop() {
+  local prefix=$1 index=0 url
+  for url in $STATS_URLS; do
+    curl -fsS -X POST "$url/stop" >"$prefix-$index.json"
+    index=$((index + 1))
+  done
+}
+
+# Processes of the app container; empty in distributed mode, where the app runs elsewhere.
+app_pids() {
+  if [ "$MODE" = all-in-one ]; then
+    docker top "$(compose ps -q app)" -eo pid | tail -n +2 | sort
+  fi
+}
+
+measure() {
+  local target=$1 profile=$2 scenario=$3 vus=$4 repeat=$5 dir=$6 pids_before
+  mkdir -p "$dir"
+  log "$target  $profile  $scenario  repeat=$repeat"
+  pids_before=$(app_pids)
+  stats_start
+  k6_run "$scenario" "$vus" "$(duration_of "$profile")" "$profile" >"$dir/k6.json" 2>"$dir/k6.log" || fail "k6 failed, see $dir"
+  stats_stop "$dir/stats"
+  # A worker that restarts under load boots the framework again, which hides its real speed.
+  comm -23 <(echo "$pids_before") <(app_pids) | grep -c . >"$dir/restarted" || true
+  if [ "$MODE" = all-in-one ]; then open_connections >"$dir/mysql-connections"; fi
+}
+
+# Stops before a wrong answer is measured as a fast one.
+preflight() {
+  local target=$1 log_file="$RESULT_DIR/$1/preflight.log" slow=--skip-slow
+  case "$RUNS" in *:slow-io*) slow= ;; esac
+  log "$target  preflight"
+  if ! compose run --rm -T --no-deps -e SLOW_DELAY_MS="${SLOW_DELAY_MS:-5000}" tools \
+    bun run verify.ts "$BASE_URL" $slow >"$log_file" 2>&1; then
+    grep -v '^ok' "$log_file" >&2 || true
+    fail "$target does not answer as expected"
+  fi
+}
+
+run_scenarios() {
+  local target=$1 repeat=$2 run profile scenario vus dir warmup_profile
+  mkdir -p "$RESULT_DIR/$target"
+  stats_start; sleep 3; stats_stop "$RESULT_DIR/$target/idle-$repeat"
+  if [ "$repeat" -eq 1 ]; then
+    preflight "$target"
+    # The entrypoint decides the number of workers. Distributed: the app container runs on another machine.
+    if [ "$MODE" = all-in-one ]; then
+      compose exec -T app /entrypoint.sh printenv SERVER_WORKERS >"$RESULT_DIR/$target/workers"
+    fi
+  fi
+  for run in $RUNS; do
+    profile=${run%%:*} scenario=${run#*:}
+    if [ "$scenario" = slow-io ]; then
+      for vus in $SLOW_CONCURRENCY; do
+        # Give each step a clean queue: a target keeps working on requests whose client is gone.
+        if [ "$MODE" = all-in-one ]; then start_app "$target"; else sleep "$SLOW_DRAIN_SECONDS"; fi
+        dir="$RESULT_DIR/$target/slow-io-vus$vus/$repeat"
+        measure "$target" max "$scenario" "$vus" "$repeat" "$dir"
+        # More open requests cannot raise the QPS of a target that is already behind.
+        grep -q '"kept_up":true' "$dir/k6.json" || break
+      done
+      continue
+    fi
+    # Full load raises the memory of a target for good, so only the max profile warms up with it.
+    if [ "$profile" = max ]; then warmup_profile=max; else warmup_profile=steady; fi
+    if [ "$WARMUP" -gt 0 ]; then
+      k6_run "$scenario" "$VUS" "$WARMUP" "$warmup_profile" >/dev/null 2>&1 || fail "the warm-up of $target failed"
+    fi
+    measure "$target" "$profile" "$scenario" "$VUS" "$repeat" "$RESULT_DIR/$target/$profile-$scenario/$repeat"
+  done
+}
+
+# The commit of this repository, with "-dirty" for uncommitted changes.
+benchmark_commit() {
+  local commit
+  commit=$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null) || { echo none; return 0; }
+  if [ -n "$(git -C "$ROOT" status --porcelain 2>/dev/null)" ]; then commit=$commit-dirty; fi
+  echo "$commit"
+}
+
+create_result_dir() {
+  local versions k6_image
+  versions=$(compose run --rm -T --no-deps tools bun run versions.ts $TARGETS)
+  k6_image=$(compose --profile tools config --images | grep k6)
+  RESULT_DIR="$ROOT/results/$(date +%Y%m%d-%H%M%S)"
+  mkdir -p "$RESULT_DIR"
+  cat >"$RESULT_DIR/meta.json" <<META
+{
+  "mode": "$MODE",
+  "runs": "${RUNS# }",
+  "virtual_users_max": $VUS,
+  "rate_steady": $RATE,
+  "ramp_to": $RAMP_TO,
+  "warmup_seconds": $WARMUP,
+  "repeat": $REPEAT,
+  "started_at": "$(date -u +%Y-%m-%dT%H:%M:%SZ)",
+  "commit": "$(benchmark_commit)",
+  "k6": "$k6_image",
+  "docker": "$(docker version --format '{{.Server.Version}} {{.Server.Os}}/{{.Server.Arch}}')",
+  "host": "$(docker info --format '{{.OperatingSystem}}, {{.NCPU}} CPUs')",
+  "versions": $versions
+}
+META
+}
+
+cmd_build() {
+  MODE=all-in-one
+  docker build -t benchmark-php-swoole -f "$ROOT/docker/php-swoole.Dockerfile" \
+    --build-arg DEBIAN_MIRROR="${DEBIAN_MIRROR:-}" "$ROOT"
+  compose build slow-service stats-agent
+  local app
+  for app in $ALL_TARGETS; do BENCH_APP=$app compose build app; done
+}
+
+cmd_run() {
+  local repeat target
+  place_on_cpus
+  size_load "$APP_CPUS" "$K6_CPUS"
+  BASE_URL=http://app:8000
+  STATS_URLS="http://127.0.0.1:$STATS_PORT"
+  start_dependencies
+  create_result_dir
+  # Interleave the targets, so slow drift of the machine does not favour one of them.
+  for repeat in $(seq "$REPEAT"); do
+    for target in $TARGETS; do
+      start_app "$target"
+      run_scenarios "$target" "$repeat"
+    done
+  done
+  compose rm -sf app >&2
+  cmd_report "$RESULT_DIR"
+}
+
+cmd_run_remote() {
+  MODE=distributed
+  REPEAT=1
+  local target=${1:-} app_cpus
+  [ -n "$target" ] || fail "usage: ./bench run-remote <target>"
+  [ -n "${TARGET_URL:-}" ] || fail "set TARGET_URL, for example http://10.0.0.10:$APP_PORT"
+  [ -n "${STATS_URLS:-}" ] || fail "set STATS_URLS to the stats-agent of every machine, separated by spaces"
+  select_target "$target"
+  TARGETS=$target
+  use_all_cpus
+  BASE_URL=${TARGET_URL%/}
+  wait_until_ready "$BASE_URL/json"
+  app_cpus=$(remote_app_cpus)
+  [ -n "$app_cpus" ] || fail "no stats agent in STATS_URLS reports a target, include the one on the target machine"
+  size_load "$app_cpus" "$K6_CPUS"
+  create_result_dir
+  run_scenarios "$target" 1
+  cmd_report "$RESULT_DIR"
+}
+
+cmd_up() {
+  MODE=distributed
+  local role=${1:-} target=${2:-}
+  use_all_cpus
+  case "$role" in
+    mysql | slow-service) compose up -d --wait "$role" stats-agent ;;
+    loadgen) compose up -d --wait stats-agent ;;
+    app)
+      [ -n "$target" ] || fail "usage: ./bench up app <target>"
+      [ -n "${DB_HOST:-}" ] && [ -n "${SLOW_SERVICE_URL:-}" ] || fail "set DB_HOST and SLOW_SERVICE_URL"
+      compose up -d --wait stats-agent
+      start_app "$target"
+      ;;
+    *) fail "unknown role: $role (mysql, slow-service, app or loadgen)" ;;
+  esac
+}
+
+cmd_report() {
+  local dir=${1:-}
+  if [ -z "$dir" ]; then dir=$(ls -d "$ROOT"/results/*/ 2>/dev/null | tail -1); fi
+  [ -d "$dir" ] || fail "no results found"
+  compose run --rm -T --no-deps --user "$(id -u):$(id -g)" tools bun run report.ts "/results/$(basename "$dir")"
+}
+
+audit_sql() {
+  compose exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mysql -uroot -N -B -e "$1"' sh "$1"
+}
+
+open_connections() { audit_sql "SELECT COUNT(*) FROM information_schema.processlist WHERE user = 'benchmark'"; }
+
+tls_handshakes() { audit_sql "SHOW GLOBAL STATUS LIKE 'Ssl_finished_accepts'" | cut -f2; }
+
+# Sends enough requests to reach every worker, so connection setup does not count as per-request SQL.
+warm_route() {
+  seq 200 | xargs -P 8 -n 20 sh -c 'for i in "$@"; do curl -fsS -o /dev/null "$0"; done' "$1"
+}
+
+# Fails when a target answers from memory, or needs more queries than the others for the same data.
+verify_queries() {
+  local check route expected actual status=0
+  audit_sql "SET GLOBAL log_output = 'TABLE'"
+  for check in /json=0 /api/v1/chirps=3 /api/v1/chirps/150=2 /api/v1/query/chirps=1 /api/v1/query/chirps/150=1; do
+    route=${check%=*} expected=${check#*=}
+    warm_route "http://127.0.0.1:$APP_PORT$route"
+    audit_sql "TRUNCATE mysql.general_log; SET GLOBAL general_log = ON"
+    curl -fsS -o /dev/null "http://127.0.0.1:$APP_PORT$route"
+    audit_sql "SET GLOBAL general_log = OFF"
+    actual=$(audit_sql "SELECT COUNT(*) FROM mysql.general_log WHERE command_type IN ('Query', 'Execute') AND user_host LIKE 'benchmark%'")
+    if [ "$actual" = "$expected" ]; then
+      echo "ok   $route runs $actual queries"
+    else
+      echo "FAIL $route runs $actual queries, expected $expected" >&2
+      status=1
+    fi
+  done
+  return "$status"
+}
+
+verify_jit() {
+  local actual
+  actual=$(compose exec -T app php -r "echo opcache_get_status(false)['jit']['on'] ? 'on' : 'off';")
+  if [ "$actual" != on ]; then echo "FAIL JIT is ${actual:-unknown}, expected on" >&2; return 1; fi
+  echo "ok   JIT is $actual"
+}
+
+cmd_verify() {
+  local target status=0
+  place_on_cpus
+  start_dependencies
+  for target in $TARGETS; do
+    start_app "$target"
+    log "verify $target"
+    case "$BENCH_APP" in
+      hypervel | laravel-octane)
+        compose exec -T app php list-middleware.php |
+          compose run --rm -T --no-deps tools bun run verify-middleware.ts || status=1 ;;
+    esac
+    case "$BENCH_APP" in
+      hypervel | laravel-octane | symfony-swoole) verify_jit || status=1 ;;
+    esac
+    verify_queries || status=1
+    compose run --rm -T --no-deps -e SLOW_DELAY_MS="${SLOW_DELAY_MS:-5000}" tools bun run verify.ts http://app:8000 || status=1
+  done
+  compose rm -sf app >&2
+  return "$status"
+}
+
+# Shows what each target really does per request: SQL, response size and headers, MySQL TLS, processes and logs.
+cmd_audit() {
+  local target route response tls_before
+  place_on_cpus
+  start_dependencies
+  audit_sql "SET GLOBAL log_output = 'TABLE'"
+  for target in $TARGETS; do
+    tls_before=$(tls_handshakes)
+    start_app "$target"
+    echo "=== $target"
+    for route in /json /api/v1/chirps /api/v1/chirps/150 /api/v1/query/chirps /api/v1/query/chirps/150; do
+      warm_route "http://127.0.0.1:$APP_PORT$route"
+      audit_sql "TRUNCATE mysql.general_log; SET GLOBAL general_log = ON"
+      response=$(curl -fsS -D - -o /dev/null -w '%{size_download} body bytes' "http://127.0.0.1:$APP_PORT$route" | tr -d '\r')
+      audit_sql "SET GLOBAL general_log = OFF"
+      echo "--- $route: $(tail -1 <<<"$response")"
+      sed '$d' <<<"$response" | sed 's/^/    < /; /< $/d'
+      audit_sql "SELECT CONCAT(command_type, ' | ', LEFT(REGEXP_REPLACE(CONVERT(argument USING utf8mb4), '[[:space:]]+', ' '), 420)) FROM mysql.general_log WHERE argument NOT LIKE 'SET GLOBAL%' AND user_host LIKE 'benchmark%' ORDER BY event_time" | sed 's/^/    sql /'
+    done
+    echo "--- open MySQL connections: $(open_connections), TLS handshakes: $(($(tls_handshakes) - tls_before))"
+    echo "--- processes: $(docker top "$(compose ps -q app)" | tail -n +2 | grep -c .), log lines while serving: $(compose logs app 2>/dev/null | grep -cE "GET|/api/v1" || true)"
+  done
+  compose rm -sf app >&2
+}
+
+COMMAND=${1:-help}
+[ $# -gt 0 ] && shift
+ARGUMENTS=()
+for option in "$@"; do
+  value=${option#*=}
+  case "$option" in
+    --target=*) TARGETS=${value//,/ } ;;
+    --scenario=*) SCENARIOS=${value//,/ } ;;
+    --profile=*) PROFILE=$value ;;
+    --vus=*) VUS=$value ;;
+    --slow-concurrency=*) SLOW_CONCURRENCY=${value//,/ } ;;
+    --rate=*) RATE=$value ;;
+    --ramp-to=*) RAMP_TO=$value ;;
+    --duration=*) DURATION=$value ;;
+    --warmup=*) WARMUP=$value ;;
+    --repeat=*) REPEAT=$value ;;
+    --quick) REPEAT=1 WARMUP=5 QUICK=1 ;;
+    --*) fail "unknown option: $option" ;;
+    *) ARGUMENTS+=("$option") ;;
+  esac
+done
+for target in $TARGETS; do select_target "$target"; done
+plan_runs
+mkdir -p "$ROOT/results"
+
+case "$COMMAND" in
+  build) cmd_build ;;
+  verify) cmd_verify ;;
+  audit) cmd_audit ;;
+  run) cmd_run ;;
+  run-remote) cmd_run_remote ${ARGUMENTS[@]+"${ARGUMENTS[@]}"} ;;
+  up) cmd_up ${ARGUMENTS[@]+"${ARGUMENTS[@]}"} ;;
+  report) cmd_report ${ARGUMENTS[@]+"${ARGUMENTS[@]}"} ;;
+  down) compose --profile tools down -v --remove-orphans ;;
+  help | -h | --help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

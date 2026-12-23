@@ -1,0 +1,9 @@
+framework:
+    secret: '%env(APP_SECRET)%'
+    http_method_override: false
+    session: false
+    serializer:
+        # The other frameworks answer with snake_case keys.
+        name_converter: serializer.name_converter.camel_case_to_snake_case
+    php_errors:
+        log: true

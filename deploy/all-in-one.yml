@@ -1,0 +1,9 @@
+# One machine. ./bench pins each service to its own CPUs; ports are bound to loopback.
+services:
+  app:
+    ports: ["127.0.0.1:${APP_PORT:-18000}:8000"]
+    depends_on:
+      mysql: { condition: service_healthy }
+      slow-service: { condition: service_started }
+  stats-agent:
+    ports: ["127.0.0.1:${STATS_PORT:-19200}:9200"]

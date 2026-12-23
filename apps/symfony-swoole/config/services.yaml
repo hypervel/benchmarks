@@ -1,0 +1,9 @@
+services:
+    _defaults:
+        autowire: true
+        autoconfigure: true
+        bind:
+            string $slowServiceUrl: '%env(SLOW_SERVICE_URL)%'
+
+    App\Controller\:
+        resource: ../src/Controller/

@@ -1,0 +1,11 @@
+# Coroutines stay off: the bundle documents them as alpha and not ready for production.
+swoole:
+    http_server:
+        host: 0.0.0.0
+        port: 8000
+        running_mode: process
+        settings:
+            worker_count: '%env(int:SERVER_WORKERS)%'
+            reactor_count: '%env(int:SERVER_REACTORS)%'
+            log_level: error
+            log_file: /dev/stderr
