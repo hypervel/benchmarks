@@ -289,6 +289,7 @@ Frameworks, PHP and MySQL keep their defaults, except for these settings:
 | Worker recycling (Hypervel, Octane) | Off | By default Hypervel restarts a worker after 100,000 requests and Octane after 500, so workers would restart again and again under load. The other targets never do |
 | Octane `clear_opcache` | `false` | By default Octane resets OPcache when a worker starts. That kept most files out of OPcache and the JIT here |
 | `SERVER_MAX_CONNECTIONS` (Rust, Go) | 100,000 | The default of 8,192 would cap `slow-io` at 1,638 QPS. Hypervel allows 100,000 coroutines |
+| `GOMEMLIMIT` (Go) | 80% of the container memory | Go does not see the limit of the container, and with the higher connection limit above it could run out of memory before it collects garbage. The other 20% is for memory that Go does not manage, such as socket buffers. `GOGC` keeps its default |
 | OPcache `file_update_protection` (PHP) | 0 | OPcache would skip the caches that are written at startup |
 | OPcache `validate_timestamps` (PHP) | 0 | The code does not change while a container runs, as in production |
 | OPcache sizes and `memory_limit` (PHP) | 256 MB for scripts, 32 MB for strings, 128 MB for the JIT, 30,000 files, 512 MB per process | Large enough that no limit affects a result |
