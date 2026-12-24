@@ -220,8 +220,40 @@ the exact CPUs. Compare results only when the target had the same number of CPUs
 ## Distributed mode
 
 Run each role on its own machine, in one private network. **The ports have no authentication, and MySQL uses a known
-password: never expose them to the internet.** `BIND_ADDRESS` limits them to one interface. Build the images on every
-machine first.
+password: never expose them to the internet.** `BIND_ADDRESS` limits them to one interface.
+
+### Prepare the machines
+
+`setup-host.sh` installs Docker and tunes the network and system settings of a machine, so that the host does not limit
+the results. Run it once on every machine, whatever its role:
+
+```sh
+sudo ./deploy/setup-host.sh
+```
+
+It works on Linux with systemd, and installs what is missing with `apt` or `dnf`, and Docker with the script from
+`get.docker.com`. It ends with a summary that includes the address for `BIND_ADDRESS`.
+
+| Setting | Value | Why |
+| --- | --- | --- |
+| Docker Engine, Compose, `curl`, `jq`, `iperf3` | Installed when missing | `./bench` needs the first three |
+| MTU of the containers | Same as the private network | Docker uses 1,500. If the network allows less, large packets must be sent again |
+| Tracked connections (`nf_conntrack_max`) | At least 262,144 | `slow-io` can need about 88,000 on the target. Linux allows 65,536 on machines with up to 4 GB |
+| Packet backlog (`netdev_max_backlog`) | At least 16,384 | Thousands of connections open at once |
+| Receive packet steering | On when the network card has fewer queues than the machine has CPUs | Otherwise a few CPUs handle all packets |
+| Swap | Off | A service that runs out of memory should fail, not slow down |
+| Automatic updates | Off | They would take CPU time during a run |
+
+- **`--mtu=N`** also changes the MTU of the private interface. Use it when your provider asks for a value, for example
+  `--mtu=1450` for a Vultr VPC.
+- **`--interface=NAME`** is needed only when several interfaces have a private address.
+
+Then measure the network with `iperf3 -s` on one machine and `iperf3 -c <address>` on another: `orm-list` sends about
+13 KB per request, so a slow network can become the limit instead of the target.
+
+### Run it
+
+Build the images on every machine first.
 
 ```sh
 # Machine 10.0.0.11
@@ -311,7 +343,7 @@ apps/       one directory per framework
 services/   slow-service (Rust) and stats-agent (Bun)
 database/   schema and seed: 10 authors, 200 chirps
 k6/         the workload
-deploy/     compose files: services.yml plus all-in-one.yml or distributed.yml
+deploy/     compose files: services.yml plus all-in-one.yml or distributed.yml, and setup-host.sh
 report/     verification and report scripts (Bun)
 docker/     shared PHP image and entrypoint
 ```
