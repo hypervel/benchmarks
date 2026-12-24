@@ -157,10 +157,13 @@ With `--scenario` alone, only `max` runs. `--profile` picks one profile.
   A target that never blocks climbs until its CPU or memory runs out, while a blocking one stays at workers ÷ 5. The
   first 10 seconds of each step are not counted.
   - Linux slows down with many more connections than 24,000 to one address, so no target can show more than 4,800 QPS.
-    The report marks a target that still kept up there as a lower bound. For a target with more CPUs, set
-    `SLOW_DELAY_MS=1000`, which raises that limit to 24,000 QPS.
+    The report marks a target that still kept up there as a lower bound. For a target with 2 or more CPUs, consider
+    `SLOW_DELAY_MS=1000`, which raises that limit to 24,000 QPS. In distributed mode, set the same value on the
+    machines of the slow service and k6, or the report calculates the wrong limit.
 
-Every repeat starts a fresh container, and so does every `slow-io` step. The other scenarios warm up for 10 seconds.
+In all-in-one mode, every repeat starts a fresh container, and so does every `slow-io` step. Distributed mode cannot
+restart the target: it waits 10 seconds before each `slow-io` step, and the target may keep the memory it has used so
+far. The other scenarios warm up for 10 seconds in both modes.
 
 Before its first measurement, each target must answer the benchmark routes with the expected data, or the run stops.
 This also works in distributed mode.
@@ -196,6 +199,9 @@ request. The default all-in-one split gives k6 3 to 6 times the target's CPUs, a
 A run with `json` therefore always prints the warning there, and the results of fast targets may be lower bounds. To
 measure them, use distributed mode with a larger k6 machine.
 
+The table is a cautious estimate, above all for targets with several CPUs. The note `k6 saturated` in the report shows
+whether k6 really was the limit.
+
 `--vus=N` sets the number yourself. Compare results only when they used the same number of virtual users per CPU.
 
 ## All-in-one mode
@@ -220,7 +226,29 @@ the exact CPUs. Compare results only when the target had the same number of CPUs
 ## Distributed mode
 
 Run each role on its own machine, in one private network. **The ports have no authentication, and MySQL uses a known
-password: never expose them to the internet.** `BIND_ADDRESS` limits them to one interface.
+password: never expose them to the internet.** Set `BIND_ADDRESS` to the private address of each machine, as below. The
+default publishes the ports on every interface, and `ufw` or `firewalld` does not block ports that Docker publishes.
+
+### Choose the machines
+
+These sizes are enough for a target with 1 or 2 CPUs. Larger targets have not been tested in this mode.
+
+| Role | Size |
+| --- | --- |
+| k6 | 12 CPUs |
+| Target | 4 CPUs, 8 GB |
+| MySQL | 4 CPUs, 8 GB |
+| Slow service | 2 CPUs, or the MySQL machine |
+
+- **The slow service can share the MySQL machine**, because they are never busy at the same time: `slow-io` does not use
+  MySQL, and no other scenario calls the slow service.
+- **Give the target fewer CPUs than its machine has**, with `APP_CPUS`. The rest handles the network and the system,
+  which would otherwise take time from the target.
+- **To see how a target scales**, change only `APP_CPUS` and `APP_CPUSET` and keep the machines.
+- **Compare results only when all machines had the same size.** Other machines change the results, even when the target
+  has the same number of CPUs.
+
+Use the same operating system and CPU model everywhere, with dedicated CPUs.
 
 ### Prepare the machines
 
@@ -253,24 +281,26 @@ Then measure the network with `iperf3 -s` on one machine and `iperf3 -c <address
 
 ### Run it
 
-Build the images on every machine first.
+Build the images on every machine first. This example gives the target 2 CPUs.
 
 ```sh
 # Machine 10.0.0.11
-./bench up mysql
+BIND_ADDRESS=10.0.0.11 ./bench up mysql
 # Machine 10.0.0.12
-./bench up slow-service
+BIND_ADDRESS=10.0.0.12 ./bench up slow-service
 # Machine 10.0.0.10; repeat with another target to switch
-DB_HOST=10.0.0.11 SLOW_SERVICE_URL=http://10.0.0.12:9100/ ./bench up app hypervel
+APP_CPUS=2 APP_CPUSET=0-1 \
+BIND_ADDRESS=10.0.0.10 DB_HOST=10.0.0.11 SLOW_SERVICE_URL=http://10.0.0.12:9100/ \
+  ./bench up app hypervel
 # Machine 10.0.0.13
-./bench up loadgen
+BIND_ADDRESS=10.0.0.13 ./bench up loadgen
 TARGET_URL=http://10.0.0.10:18000 \
-STATS_URLS="http://10.0.0.10:19200 http://10.0.0.11:19200 http://10.0.0.12:19200 http://127.0.0.1:19200" \
+STATS_URLS="http://10.0.0.10:19200 http://10.0.0.11:19200 http://10.0.0.12:19200 http://10.0.0.13:19200" \
   ./bench run-remote hypervel
 ```
 
-`STATS_URLS` must include the target machine: `run-remote` reads its CPU count there to set the number of
-[virtual users](#virtual-users).
+`STATS_URLS` lists every machine once. It must include the target machine: `run-remote` reads the CPU count of the
+target there to set the number of [virtual users](#virtual-users).
 
 `run-remote` tests one target per call, measures everything once instead of three times, and writes a report for that
 target only. Repeat the call to see how much the results vary, and compare the reports of the targets yourself.
@@ -296,7 +326,8 @@ the machine where you run it.
   - MySQL, k6 or the slow service was saturated: the number is a lower bound.
   - The target was not limited by its CPU: something else held it back. If that was k6, the number is a lower bound. If
     all workers of a blocking target were waiting for MySQL, it is not: more load would only add latency.
-  - Throughput drifted by more than 10%, or processes restarted.
+  - Throughput drifted by more than 10%, or processes restarted. Distributed mode cannot see restarts. After a run, look
+    for processes that ran out of memory on the target machine: `sudo journalctl -k | grep "Killed process"`.
 
 ## Same baseline for every target
 
