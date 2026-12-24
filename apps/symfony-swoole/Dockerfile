@@ -10,6 +10,8 @@ RUN composer dump-autoload --no-dev --optimize
 RUN mkdir -p public var
 
 COPY docker/entrypoint.sh /entrypoint.sh
+# A worker is blocked while a request waits, so one per CPU would leave the CPU idle.
+ENV WORKERS_PER_CPU=4
 ENV APP_ENV=prod APP_DEBUG=0
 ENTRYPOINT ["/entrypoint.sh"]
 CMD ["sh", "-c", "php bin/console cache:warmup && exec php bin/console swoole:server:run"]

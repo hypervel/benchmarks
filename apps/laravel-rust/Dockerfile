@@ -8,6 +8,8 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry --mount=type=cache,targe
 FROM debian:trixie-20261218-slim
 WORKDIR /srv
 COPY docker/entrypoint.sh /entrypoint.sh
+# A worker serves other requests while one waits, so one per CPU can use all of it.
+ENV WORKERS_PER_CPU=1
 COPY --from=build /app /usr/local/bin/app
 # The HTTP client refuses to start without CA certificates, even for plain HTTP.
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/

@@ -1,8 +1,7 @@
 #!/bin/sh
-# Gives each container a throwaway key and the same number of workers per CPU.
+# Gives each container a throwaway key and its workers. The Dockerfile of each app sets WORKERS_PER_CPU.
 set -eu
 
-WORKERS_PER_CPU=2
 GO_MEMORY_PERCENT=80
 
 random_key() { head -c 32 /dev/urandom | base64 | tr -d '\n'; }

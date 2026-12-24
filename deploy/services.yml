@@ -22,7 +22,7 @@ services:
       net.ipv4.tcp_tw_reuse: 1
     environment:
       APP_CPUS: ${APP_CPUS:-1}
-      # Empty means two per CPU.
+      # Empty means WORKERS_PER_CPU of the app's Dockerfile for each CPU.
       SERVER_WORKERS: ${SERVER_WORKERS:-}
       SLOW_SERVICE_URL: ${SLOW_SERVICE_URL:-http://slow-service:9100/}
       # Laravel Rust and Go accept 8192 connections by default, which would cap slow-io at 8192 / 5 s = 1638 QPS.

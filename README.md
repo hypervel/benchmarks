@@ -171,7 +171,8 @@ This also works in distributed mode.
 ### Virtual users
 
 A virtual user sends a request, waits for the response and sends the next one. In the `max` profile, `./bench` sets
-their number from the CPUs of the target: **128 per CPU**, which is 64 per worker.
+their number from the CPUs of the target: **128 per CPU**, for every target. That is 128 per worker for a target that
+does not block, and 32 for a blocking one.
 
 | Target CPUs | Virtual users |
 | ---: | ---: |
@@ -346,8 +347,8 @@ Frameworks, PHP and MySQL keep their defaults, except for these settings:
 
 | Setting | Here | Why |
 | --- | --- | --- |
-| Workers | 2 per CPU | Same count for every target: Swoole workers, `GOMAXPROCS` and Tokio worker threads. Override with `SERVER_WORKERS` |
-| Swoole reactor threads | 1 per CPU | Octane starts one per worker by default |
+| Workers | 1 per CPU, or 4 for blocking targets | See [Workers](#workers) |
+| Swoole reactor threads | 1 per CPU | Same for every Swoole target. Octane starts one per worker by default |
 | Octane task workers | `--task-workers=0` | Octane starts one per CPU by default; no other target has any. One idle task worker remains |
 | Worker recycling (Hypervel, Octane) | Off | By default Hypervel restarts a worker after 100,000 requests and Octane after 500, so workers would restart again and again under load. The other targets never do |
 | Octane `clear_opcache` | `false` | By default Octane resets OPcache when a worker starts. That kept most files out of OPcache and the JIT here |
@@ -358,6 +359,27 @@ Frameworks, PHP and MySQL keep their defaults, except for these settings:
 | OPcache sizes and `memory_limit` (PHP) | 256 MB for scripts, 32 MB for strings, 128 MB for the JIT, 30,000 files, 512 MB per process | Large enough that no limit affects a result |
 | MySQL | No binary log, no performance schema, 512 MB buffer pool, 2,000 connections | MySQL is not under test, so it should use little CPU. The same for every target |
 | Doctrine access (Symfony) | Through `ManagerRegistry` | An injected entity manager keeps entities between requests and skips a query |
+
+### Workers
+
+Every target gets the same CPUs and memory, and enough workers to use them. The number of workers differs, because a
+worker does not mean the same everywhere:
+
+| Targets | While a request waits | Workers per CPU |
+| --- | --- | ---: |
+| `hypervel`, `laravel-rust`, `laravel-go` | The worker serves other requests | 1 |
+| `laravel-octane`, `symfony-swoole` | The worker is blocked | 4 |
+
+- **One worker that never blocks can use a whole CPU.** More would only take turns on it. One per CPU is also the usual
+  default of these runtimes.
+- **A blocking worker leaves its CPU idle** while it waits for MySQL, so it needs others to fill the gap. How many
+  depends on how long a request waits compared with its CPU time. MySQL is close and the queries are short here, so a
+  few are enough. An application that waits longer needs more, and each one costs memory.
+- **The numbers are the same in every scenario** and are not tuned for one of them.
+
+A worker is a Swoole worker process, a Tokio worker thread, or one of the threads that `GOMAXPROCS` allows to run Go
+code at the same time. `WORKERS_PER_CPU` in the Dockerfile of each app sets the number. `SERVER_WORKERS` replaces it
+with a total for every target, for example to test other numbers. Compare results only when they used the same numbers.
 
 ## Open file limits
 
